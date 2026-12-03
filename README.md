@@ -165,3 +165,17 @@ ssh utilizador@servidor "cd ~/domains/<domínio>/public_html && git pull --ff-on
 `config.php`, as bases de dados (`data/*.sqlite`), `data/protocolos/` e `data/logos/` estão no `.gitignore`
 e nunca são alterados pelo `git pull`. Se alguém tiver mudado ficheiros diretamente no servidor, o `git pull`
 pára e avisa (ver com `git status`) em vez de os apagar. A pasta `.git` está bloqueada no `.htaccess`.
+
+## Chaves só de leitura (assistentes e scripts)
+
+Para um programa (por exemplo, o assistente Zé-Bot) consultar os dados sem usar a palavra-passe,
+crie no servidor uma chave só de leitura para o seu utilizador:
+
+```bash
+ssh utilizador@servidor "cd ~/domains/<domínio>/public_html && php api.php chave_leitura <login>"
+```
+
+A chave aparece uma única vez (na base de dados fica só o hash). Com o cabeçalho
+`X-Chave-Leitura: <chave>` só se pode consultar (`api.php?a=all`, opcionalmente `&curso=<id>`, e
+`api.php?a=protocolo_ficheiro&f=<id>`), com as permissões desse utilizador; qualquer outra ação é
+recusada. Para anular todas as chaves de um utilizador: `php api.php chave_leitura_revogar <login>`.

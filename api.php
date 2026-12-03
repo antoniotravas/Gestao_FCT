@@ -14,7 +14,11 @@ header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 
-if (PHP_SAPI !== 'cli') {
+// Pedidos com chave de leitura (ex.: o assistente Zé-Bot) não usam sessão nem cookies.
+$CHAVE_LEITURA = (string)($_SERVER['HTTP_X_CHAVE_LEITURA'] ?? '');
+if ($CHAVE_LEITURA !== '') {
+    $_SESSION = [];
+} elseif (PHP_SAPI !== 'cli') {
     session_set_cookie_params([
         'httponly' => true,
         'samesite' => 'Strict',
@@ -326,6 +330,24 @@ function perfil_publico(): array {
  *   php api.php importar dados.json   -> importa um ficheiro JSON no formato do pedido «importar»
  */
 if (PHP_SAPI === 'cli') {
+    if (in_array($argv[1] ?? '', ['chave_leitura', 'chave_leitura_revogar'], true)) {
+        $st = db()->prepare('SELECT id, nome FROM utilizadores WHERE login = ? AND ativo = 1');
+        $st->execute([(string)($argv[2] ?? '')]);
+        $u = $st->fetch() ?: null;
+        if (!$u) { fwrite(STDERR, "Utilizador ativo não encontrado. Uso: php api.php chave_leitura <login> [descrição]\n"); exit(1); }
+        tabela_chaves();
+        if ($argv[1] === 'chave_leitura_revogar') {
+            $st = db()->prepare('DELETE FROM chaves_leitura WHERE utilizador_id = ?');
+            $st->execute([$u['id']]);
+            echo "Revogadas {$st->rowCount()} chave(s) de {$u['nome']}.\n";
+            exit(0);
+        }
+        $chave = bin2hex(random_bytes(24));
+        db()->prepare('INSERT INTO chaves_leitura (utilizador_id, hash, descricao, criada_em) VALUES (?, ?, ?, ?)')
+            ->execute([$u['id'], hash('sha256', $chave), (string)($argv[3] ?? 'Zé-Bot'), date('Y-m-d H:i')]);
+        echo "Chave só de leitura para {$u['nome']} (guarde-a já: não volta a ser mostrada):\n$chave\n";
+        exit(0);
+    }
     if (($argv[1] ?? '') === 'lembretes') { // para uma tarefa agendada (cron) no servidor: um email por utilizador
         $res = [];
         foreach (db()->query('SELECT id, nome, papel FROM utilizadores WHERE ativo = 1 ORDER BY id')->fetchAll() as $u) {
@@ -337,7 +359,7 @@ if (PHP_SAPI === 'cli') {
         exit(0);
     }
     if (($argv[1] ?? '') !== 'importar' || !is_file($argv[2] ?? '')) {
-        fwrite(STDERR, "Uso: php api.php importar ficheiro.json [id do curso]  |  php api.php lembretes
+        fwrite(STDERR, "Uso: php api.php importar ficheiro.json [id do curso]  |  php api.php lembretes  |  php api.php chave_leitura <login> [descrição]  |  php api.php chave_leitura_revogar <login>
 ");
         exit(1);
     }
@@ -464,6 +486,33 @@ function validar_login(string $login): string {
     }
     return $login;
 }
+/* ---------- Chaves só de leitura (para assistentes e scripts) ----------
+ * Criadas no servidor com: php api.php chave_leitura <login> [descrição]
+ * A chave só é mostrada uma vez; na base de dados fica só o hash (SHA-256).
+ * Com o cabeçalho «X-Chave-Leitura: <chave>» só se pode CONSULTAR (ACOES_LEITURA, por GET),
+ * com as permissões do utilizador a quem pertence. Nunca altera nem apaga dados.
+ */
+const ACOES_LEITURA = ['all', 'protocolo_ficheiro'];
+
+function tabela_chaves(): void {
+    db()->exec('CREATE TABLE IF NOT EXISTS chaves_leitura (
+        id INTEGER PRIMARY KEY, utilizador_id INTEGER NOT NULL REFERENCES utilizadores(id) ON DELETE CASCADE,
+        hash TEXT NOT NULL UNIQUE, descricao TEXT, criada_em TEXT, ultimo_uso TEXT)');
+}
+function utilizador_por_chave(string $chave): ?array {
+    if (strlen($chave) < 32) return null;
+    tabela_chaves();
+    $st = db()->prepare('SELECT u.id, u.nome, u.login, u.papel, k.id AS chave_id FROM chaves_leitura k
+                         JOIN utilizadores u ON u.id = k.utilizador_id WHERE k.hash = ? AND u.ativo = 1');
+    $st->execute([hash('sha256', $chave)]);
+    $u = $st->fetch();
+    if (!$u) return null;
+    db()->prepare('UPDATE chaves_leitura SET ultimo_uso = ? WHERE id = ?')->execute([date('Y-m-d H:i'), $u['chave_id']]);
+    unset($u['chave_id']);
+    $u['id'] = (int)$u['id'];
+    return $u;
+}
+
 function entrar(int $uid): void {
     session_regenerate_id(true);
     $_SESSION = ['uid' => $uid];
@@ -510,7 +559,14 @@ switch ($action) {
 }
 
 /* ---------- Ações autenticadas ---------- */
-$U = utilizador_sessao() ?? fail('Sessão expirada. Inicie sessão novamente.', 401);
+if ($CHAVE_LEITURA !== '') {
+    $U = utilizador_por_chave($CHAVE_LEITURA);
+    if (!$U) { sleep(1); fail('Chave de leitura inválida ou revogada.', 401); }
+    if ($method !== 'GET' || !in_array($action, ACOES_LEITURA, true)) fail('Esta chave só permite consultar dados.', 403);
+    if (isset($_GET['curso'])) $_SESSION['curso'] = (int)$_GET['curso']; // validado logo abaixo
+} else {
+    $U = utilizador_sessao() ?? fail('Sessão expirada. Inicie sessão novamente.', 401);
+}
 $ADMIN = $U['papel'] === 'admin';
 $CURSOS = cursos_acessiveis($U);
 $idsCursos = array_map('intval', array_column($CURSOS, 'id'));
